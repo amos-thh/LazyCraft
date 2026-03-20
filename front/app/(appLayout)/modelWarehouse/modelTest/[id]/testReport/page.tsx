@@ -1,21 +1,52 @@
 'use client'
 import React, { useCallback, useEffect, useState } from 'react'
-import { Breadcrumb, Button, Card, Table } from 'antd'
+import { Breadcrumb, Button, Card, Table, Tag, Tabs } from 'antd'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import InfoTitle from '../../../components/InfoTitle'
 import styles from './index.module.scss'
 import { getAdjustInfo } from '@/infrastructure/api/modelAdjust'
+import { getMetricResults as getMetricResultsApi } from '@/infrastructure/api/modelTest'
 
 const Dimension = (req) => {
   const { id } = req.params
   const router = useRouter()
   const [reportInfo, setReportInfo] = useState<any>({})
-  const getReportInfo = useCallback(() => {
-    getAdjustInfo({ url: `/model_evalution/evaluation_summary/${id}` }).then((res) => {
-      setReportInfo(res?.result)
-    })
+  const [metricResults, setMetricResults] = useState<any[]>([])
+  const [loading, setLoading] = useState(false)
+
+  const getReportInfo = useCallback(async () => {
+    setLoading(true)
+    try {
+      const res: any = await getAdjustInfo({ url: `/model_evalution/evaluation_summary/${id}` })
+      if (res?.result) {
+        setReportInfo(res.result)
+        // 如果是指标测评，提取指标结果
+        if (res.result.evaluation_method === 'metric' && res.result.dimensions) {
+          // dimensions 结构：[{dataset_id, dataset_name, metrics: [{metric_name, metric_score}]}]
+          const allMetrics: any[] = []
+          res.result.dimensions.forEach((dataset: any) => {
+            if (dataset.metrics) {
+              dataset.metrics.forEach((metric: any) => {
+                allMetrics.push({
+                  dataset_id: dataset.dataset_id,
+                  dataset_name: dataset.dataset_name,
+                  metric_name: metric.metric_name,
+                  metric_score: metric.metric_score,
+                })
+              })
+            }
+          })
+          setMetricResults(allMetrics)
+        }
+      }
+    } catch (error) {
+      console.error('获取报告信息失败:', error)
+    } finally {
+      setLoading(false)
+    }
   }, [id])
+  
   useEffect(() => {
     getReportInfo()
   }, [getReportInfo])
@@ -73,6 +104,21 @@ const Dimension = (req) => {
       ),
     },
   ]
+  const columnsC: any = [
+    {
+      title: '数据集',
+      dataIndex: 'dataset_name',
+    },
+    {
+      title: '指标名称',
+      dataIndex: 'metric_name',
+    },
+    {
+      title: '得分',
+      dataIndex: 'metric_score',
+      render: (text: number) => text?.toFixed(2) || '0.00',
+    },
+  ]
   return (
     <div className={styles.testReportWrap}>
       <div className={styles.container}>
@@ -99,7 +145,7 @@ const Dimension = (req) => {
               创建人：{reportInfo?.created_by}
             </div>
             <div className={styles.detailWrap}>
-              <div>测评类型：<span style={{ color: '#071127' }}>{reportInfo?.evaluation_method === 'manual' ? '人工测评' : 'AI测评'}</span></div>
+              <div>测评类型：<span style={{ color: '#071127' }}>{reportInfo?.evaluation_method === 'manual' ? '人工测评' : reportInfo?.evaluation_method === 'ai' ? 'AI测评' : '指标测评'}</span></div>
               <div>测评进度：<span style={{ color: '#071127' }}>{reportInfo?.progress}</span></div>
             </div>
           </div>
@@ -121,7 +167,14 @@ const Dimension = (req) => {
               )
             }
           </div>}
-          {reportInfo?.evaluation_method !== 'manual' && <div className={styles.resultWrap}>
+          {reportInfo?.evaluation_method === 'metric' && <div className={styles.resultWrap}>
+            <div className={styles.resultItem}>
+              <div>
+                <Table rowKey="index" size="middle" pagination={false} dataSource={metricResults} loading={loading} columns={columnsC} />
+              </div>
+            </div>
+          </div>}
+          {reportInfo?.evaluation_method === 'ai' && <div className={styles.resultWrap}>
             <div className={styles.resultItem}>
               <div>
                 <Table rowKey={'dimension_name'} size="middle" pagination={false} dataSource={reportInfo?.dimensions} columns={columnsB} />

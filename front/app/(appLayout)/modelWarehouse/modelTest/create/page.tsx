@@ -12,6 +12,7 @@ import Iconfont from '@/app/components/base/iconFont'
 import { createModel, getBaseModelList, getModelListDraw } from '@/infrastructure/api/modelAdjust'
 import Toast, { ToastTypeEnum } from '@/app/components/base/flash-notice'
 import { noOnlySpacesRule } from '@/shared/utils'
+import MetricConfig from './MetricConfig'
 
 const { Dragger } = Upload
 const { TextArea } = Input
@@ -41,6 +42,8 @@ const ModelTestCreate = () => {
   const [datasetList, setDatasetList] = useState([])
   const [evaluation_type, setDatasetType] = useState('online')
   const [testType, setTestType] = useState('manual')
+  const [datasetsMetrics, setDatasetsMetrics] = useState<any[]>([])
+  const [selectedDatasets, setSelectedDatasets] = useState<any[]>([])
   const getMList = async () => {
     const res: any = await getModelListDraw({
       url: '/infer-service/list/draw',
@@ -77,8 +80,34 @@ const ModelTestCreate = () => {
   }, [])
   const handleOk = () => {
     baseForm.validateFields().then((values: any) => {
-      if (values.evaluation_type === 'offline')
-        values.dataset_id = values?.dataset_id?.filter(item => item?.status === 'done').map((item) => { return item?.response?.result?.dataset_id })
+      // 构建数据集配置
+      let datasetType = values.evaluation_type
+      const datasetsList: any[] = []
+      
+      if (values.evaluation_type === 'offline') {
+        const offlineDatasets = values?.dataset_id?.filter(item => item?.status === 'done') || []
+        offlineDatasets.forEach((item: any) => {
+          datasetsList.push({
+            dataset_id: item?.response?.result?.dataset_id,
+            dataset_name: item?.name,
+          })
+        })
+      } else {
+        // 在线数据集
+        const onlineDatasetIds = values?.dataset_id || []
+        onlineDatasetIds.forEach((id: number) => {
+          const ds = datasetList.find((d: any) => d.id === id)
+          datasetsList.push({
+            dataset_id: id,
+            dataset_name: ds?.name || `数据集${id}`,
+          })
+        })
+      }
+
+      // 非指标测评：提取 dataset_id 数组用于合并
+      if (values?.evaluation_method !== 'metric') {
+        values.dataset_id = datasetsList.map(d => d.dataset_id)
+      }
 
       if (values?.evaluation_method === 'ai') {
         values?.dimensions?.forEach((dimension) => {
@@ -93,6 +122,19 @@ const ModelTestCreate = () => {
 
       if (ai_evaluator_name?.[1])
         values.ai_evaluator_name = ai_evaluator_name[1]
+
+      // 如果是指标测评，添加数据集和指标配置
+      if (values?.evaluation_method === 'metric') {
+        // 构建 datasets 参数：外层统一 dataset_type，内层包含 dataset_id 和 metrics
+        values.datasets = datasetsList.map(ds => {
+            const dsMetrics = datasetsMetrics.find(dm => dm.dataset_id === ds.dataset_id)
+            return {
+              dataset_id: ds.dataset_id,
+              metrics: dsMetrics?.metrics || [],
+            }
+          })
+        values.dimensions = []
+      }
 
       createModel({ url: '/model_evalution/create_task', body: { ...values } }).then((res) => {
         if (res.status === 500 || res.status === 400) {
@@ -115,6 +157,29 @@ const ModelTestCreate = () => {
   const onValuesChange = (changeValue) => {
     if (changeValue.evaluation_type)
       setDatasetType(changeValue.evaluation_type)
+
+    // 当数据集选择变化时，更新 selectedDatasets
+    if (changeValue.dataset_id) {
+      const selectedIds = changeValue.dataset_id || []
+      const newSelectedDatasets = selectedIds.map((item: any) => {
+        // 离线数据集
+        if (item?.response?.result?.dataset_id) {
+          return {
+            dataset_id: item.response.result.dataset_id,
+            dataset_name: item.name,
+            dataset_type: 'offline',
+          }
+        }
+        // 在线数据集
+        const ds = datasetList.find((d: any) => d.id === item)
+        return {
+          dataset_id: item,
+          dataset_name: ds?.name || `数据集${item}`,
+          dataset_type: evaluation_type,
+        }
+      })
+      setSelectedDatasets(newSelectedDatasets)
+    }
 
     if (changeValue.evaluation_method) {
       setTestType(changeValue.evaluation_method)
@@ -139,8 +204,8 @@ const ModelTestCreate = () => {
           }],
         })
       }
-      else {
-        // 如果选择AI测评，清空人工测评相关的字段
+      else if (changeValue.evaluation_method === 'ai') {
+        // AI 测评
         baseForm.setFieldsValue({
           dimensions: [{
             dimension_name: '',
@@ -153,6 +218,18 @@ const ModelTestCreate = () => {
               { option_name: '' },
             ],
           }],
+        })
+        setEnableMetricEvaluation(false)
+      }
+      else if (changeValue.evaluation_method === 'metric') {
+        // 指标测评 - 清空所有维度配置
+        baseForm.setFieldsValue({
+          ai_evaluator_name: undefined,
+          ai_evaluator_type: undefined,
+          prompt: undefined,
+          scene: undefined,
+          scene_descrp: undefined,
+          dimensions: [],
         })
       }
     }
@@ -335,6 +412,7 @@ const ModelTestCreate = () => {
                 <Radio.Group>
                   <Radio value={'manual'}>人工测评</Radio>
                   <Radio value={'ai'}>AI测评</Radio>
+                  <Radio value={'metric'}>指标测评</Radio>
                 </Radio.Group>
               </Form.Item>
             </Col>
@@ -655,6 +733,15 @@ metric:
                 </Col>
               </Row>
             </Col>}
+            {testType === 'metric' && (
+              <Col xl={24} lg={24}>
+                <MetricConfig
+                  datasets={selectedDatasets}
+                  dataset_type={evaluation_type}
+                  onDatasetsMetricsChange={setDatasetsMetrics}
+                />
+              </Col>
+            )}
           </Row>
         </Form>
       </div>

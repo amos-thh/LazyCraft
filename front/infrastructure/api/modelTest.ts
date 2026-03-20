@@ -1,9 +1,7 @@
 import type { Fetcher } from 'swr'
 import { get, post } from './base'
 import type {
-
   BaseResponse,
-
 } from '@/core/data/common'
 
 export const deleteTest: Fetcher<BaseResponse, { url: string }> = ({ url }) => {
@@ -22,3 +20,16 @@ export const getAdjustInfo: Fetcher<BaseResponse, { url: string }> = ({ url }) =
 
 export const getTestList: Fetcher<BaseResponse, { url: string; options: { params: { page: string; per_page: string; keyword: string } } }> = ({ url, options }) =>
   get<BaseResponse>(url, options)
+
+// 指标测评相关 API
+export const getSupportedMetrics: Fetcher<BaseResponse, { url: string }> = ({ url }) =>
+  get<BaseResponse>(url)
+
+// 分析数据集并推荐指标（POST 请求，支持批量分析）
+// 参数：dataset_ids (数组), dataset_type
+export const analyzeDatasetMetrics: Fetcher<BaseResponse, { url: string; body: { dataset_ids: number[]; dataset_type: string } }> = ({ url, body }) =>
+  post<BaseResponse>(url, { body })
+
+// 获取指标评估结果（按数据集分组）
+export const getMetricResults: Fetcher<BaseResponse, { url: string }> = ({ url }) =>
+  get<BaseResponse>(url)

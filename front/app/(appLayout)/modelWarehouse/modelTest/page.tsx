@@ -171,7 +171,7 @@ const ModelAdjust = () => {
     {
       title: '测评方式',
       dataIndex: 'evaluation_method',
-      render: text => <span>{text === 'manual' ? '人工测评' : 'AI测评'}</span>,
+      render: text => <span>{text === 'manual' ? '人工测评' : text === 'ai' ? 'AI测评' : '指标测评'}</span>,
     },
     {
       title: '测评进度',
@@ -194,8 +194,29 @@ const ModelAdjust = () => {
       align: 'right',
       width: 240,
       render: (_, record: any) => {
-        const { status } = record
+        const { status, evaluation_method } = record
         const btnDisabled = status === 'dataset_processing' || record?.status === 'ai_evaluating'
+        // 指标测评只显示测评报告、下载、删除按钮
+        if (evaluation_method === 'metric') {
+          return (
+            <>
+              <Button type='link' disabled={btnDisabled} size="small" onClick={() => handleJump(record, 'testReport')}>测评报告</Button>
+              <Button type='link' disabled={btnDisabled} size="small" onClick={() => handleDownload(record)}>下载</Button>
+              {canAddDelete && <Popconfirm
+                title="提示"
+                disabled={btnDisabled}
+                description="是否确认删除"
+                onConfirm={() => handleDelete(record)}
+                okText="是"
+                cancelText="否"
+              >
+                <Button disabled={btnDisabled} type='link' size="small" danger>删除</Button>
+              </Popconfirm>}
+            </>
+          )
+        }
+        
+        // 人工测评和 AI 测评显示原有按钮
         return (
           <>
             {canEdit

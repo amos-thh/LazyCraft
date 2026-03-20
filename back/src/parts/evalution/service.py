@@ -18,7 +18,7 @@ import logging
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
-
+from collections import defaultdict
 import pandas as pd
 from flask_login import current_user
 from sqlalchemy import func, or_
@@ -35,7 +35,9 @@ from parts.logs import Action, LogService, Module
 from utils.util_database import db
 
 from .model import (Dimension, DimensionOption, EvaluationDatasetData,
-                    EvaluationDatasetFile, EvaluationScore, Task)
+                    EvaluationDatasetFile, EvaluationMetric, EvaluationScore, Task)
+from .metrics import MetricFactory
+from .dataset_analyzer import MetricRecommender
 
 
 class Service:
@@ -170,6 +172,81 @@ class Service:
 
         # 提交数据库会话
         db.session.commit()
+
+    def create_metric_configs(self, task_id: int, datasets: list):
+        """创建评估指标配置。
+
+        Args:
+            task_id (int): 任务 ID。
+            datasets (list): 数据集以及对应的指标列表
+
+        Returns:
+            None: 无返回值。
+        """
+        try:
+            for dataset in datasets:
+                if not dataset["metrics"]:
+                    dataset["metrics"] = self.analyze_and_recommend_metrics(dataset["dataset_id"])
+            
+                # 创建指标配置
+                for metric in dataset["metrics"]:
+                    # 检查指标是否有效
+                    metric_obj = MetricFactory.create_metric(metric)
+                    if not metric_obj:
+                        logging.warning(f"无效的评估指标：{metric}")
+                        continue
+                    
+                    config = EvaluationMetric(
+                        dataset_id=dataset["dataset_id"],
+                        task_id=task_id,
+                        metric_name=metric_obj.name,
+                        metric_description=metric_obj.description,
+                        metric_score=0,
+                    )
+                    db.session.add(config)
+            
+            db.session.commit()
+            logging.info(f"为任务 {task_id} 创建了 {sum(len(d['metrics']) for d in datasets)} 个指标配置")
+        except Exception as e:
+            logging.error(f"创建指标配置失败：{e}")
+            db.session.rollback()
+
+    def analyze_and_recommend_metrics(self, dataset_id: int, dataset_type: str = 'offline') -> list:
+        """分析数据集并推荐评估指标。
+
+        Args:
+            dataset_id (int): 数据集 ID。
+
+        Returns:
+            list: 推荐的指标名称列表。
+        """
+        try:
+            # 使用推荐器分析并推荐
+            recommender = MetricRecommender()
+            return recommender.analyze_and_recommend_metrics(dataset_id, dataset_type=dataset_type)
+        except Exception as e:
+            logging.error(f"分析数据集并推荐指标失败：{e}")
+            return []
+
+    def get_task_metrics(self, task_id: int) -> list:
+        """获取任务的评估指标配置。
+
+        Args:
+            task_id (int): 任务 ID。
+
+        Returns:
+            list: 指标配置列表。
+        """
+        metrics = EvaluationMetric.query.filter_by(task_id=task_id).all()
+        return [
+            {
+                "id": m.id,
+                "metric_name": m.metric_name,
+                "metric_description": m.metric_description,
+                "metric_score": m.metric_score,
+            }
+            for m in metrics
+        ]
 
     def query_task_list(self, page: int, per_page: int, keyword: str, qtype: str):
         """查询任务列表。
@@ -824,7 +901,7 @@ class Service:
         )
         return prompt
 
-    def start_evaluation(self, task_id):
+    def start_evaluation(self, task_id, evaluation_method):
         """开始评估任务。
 
         Args:
@@ -836,7 +913,10 @@ class Service:
         logging.info(f"start start_evaluation: {task_id}")
         self.dataset_process(task_id)
         logging.info(f"end dataset_process: {task_id}")
-        self.ai_evaluation_process(task_id)
+        if evaluation_method == "ai":
+            self.ai_evaluation_process(task_id)
+        elif evaluation_method == "metric":
+            self.start_metric_evaluation(task_id)
 
     # 处理数据集，对没有response的数据进行推理
     def dataset_process(self, task_id):
@@ -853,18 +933,26 @@ class Service:
         """
         logging.info(f"start dataset_process: {task_id}")
         task = Task.query.get(task_id)
-        dataset_id = task.dataset_id
-        dataset_data = (
-            EvaluationDatasetData.query.filter_by(dataset_id=dataset_id)
-            .filter(EvaluationDatasetData.response.is_(None))
-            .all()
-        )
+        if task.evaluation_method == "metric":
+            dataset_data = (
+                EvaluationDatasetData.query.filter(EvaluationDatasetData.dataset_id.in_(db.session.query(EvaluationMetric.dataset_id).filter_by(task_id=task_id)))
+                .filter(EvaluationDatasetData.response.is_(None))
+                .all()
+            )
+        else:
+            dataset_data = (
+                EvaluationDatasetData.query.filter_by(dataset_id=task.dataset_id)
+                .filter(EvaluationDatasetData.response.is_(None))
+                .all()
+            )
         model = task.model
         if dataset_data == []:
             if task.evaluation_method == "ai":
                 task.status = "ai_evaluating"
-            else:
+            elif task.evaluation_method == "manual":
                 task.status = "manual_evaluating"
+            else:
+                task.status = "metric_evaluating"
         else:
             llm = self.llm_model_start(model, task.model_name)
             if llm is None:
@@ -922,8 +1010,10 @@ class Service:
 
                 if task.evaluation_method == "ai":
                     task.status = "ai_evaluating"
-                else:
+                elif task.evaluation_method == "manual":
                     task.status = "manual_evaluating"
+                else:
+                    task.status = "metric_evaluating"
                 # llm.stop()
                 LogService().add(
                     Module.MODEL_EVALUATE,
@@ -1125,12 +1215,26 @@ class Service:
                 logging.info(f"end ai_evaluation_process by llm: {task_id}")
             logging.info(f"end ai_evaluation_process: {task_id}")
 
-    def process_online_dataset(self, dataset_ids, task_id):
+    def process_metric_dataset(self, task_id, data):
+        if data["evaluation_type"] == "online":
+            datasets = []
+            for dataset in data["datasets"]:
+                id = self.process_online_dataset([dataset["dataset_id"]])
+                if id:
+                    datasets.append({
+                        "dataset_id": id,
+                        "metrics": dataset["metrics"]
+                    })
+        else:
+            datasets = data["datasets"]
+        self.create_metric_configs(task_id, datasets)
+        return datasets
+
+    def process_online_dataset(self, dataset_ids):
         """处理在线数据集。
 
         Args:
             dataset_ids (list): 数据集ID列表。
-            task_id (int): 任务ID。
 
         Returns:
             None: 无返回值。
@@ -1138,43 +1242,162 @@ class Service:
         Raises:
             Exception: 当处理失败时抛出异常。
         """
-        logging.info(f"begin process online dataset: {dataset_ids}, {task_id}")
-        task = self.get_task_by_id(task_id)
-        if task.evaluation_type == "online":
-            try:
-                datasets = (
-                    DataSet.query.filter(DataSet.data_type == "doc")
-                    .filter(DataSet.id.in_(dataset_ids))
-                    .all()
-                )
-                dataset_id = 0
-                file_paths = []
-                for dataset in datasets:
-                    # 暂时使用v1.0.0-dirty版本
-                    version = DataSetVersion.query.filter_by(
-                        data_set_id=dataset.id, version="v1.0.0-dirty"
-                    ).first()
-                    # version.data_set_file_ids 是 list
-                    if version.data_set_file_ids:
-                        for file_id in version.data_set_file_ids:
-                            data_file = DataSetFile.query.get(file_id)
-                            if data_file and data_file.path:
-                                file_paths.append(data_file.path)
+        logging.info(f"begin process online dataset: {dataset_ids}")
+        try:
+            datasets = (
+                DataSet.query.filter(DataSet.data_type == "doc")
+                .filter(DataSet.id.in_(dataset_ids))
+                .all()
+            )
+            dataset_id = 0
+            file_paths = []
+            for dataset in datasets:
+                # 暂时使用v1.0.0-dirty版本
+                version = DataSetVersion.query.filter_by(
+                    data_set_id=dataset.id, 
+                    version_type="branch"
+                ).order_by(DataSetVersion.created_at.desc()).first()
+                # version.data_set_file_ids 是 list
+                if version.data_set_file_ids:
+                    for file_id in version.data_set_file_ids:
+                        data_file = DataSetFile.query.get(file_id)
+                        if data_file and data_file.path:
+                            file_paths.append(data_file.path)
 
-                if len(file_paths) > 0:
-                    dataset_id = Service().upload_datasets(file_paths)
-                    task.dataset_id = dataset_id
-                    db.session.commit()
-                else:
-                    task.status = "dateset_error"
-                    db.session.commit()
-                    return False
-                # 更新任务数据集字段
-            except Exception as e:
-                task.status = "dateset_error"
-                task.failed_reason = str(e)
-                db.session.commit()
-                return False
-        logging.info(f"end process online dataset: {dataset_ids}, {task_id}")
-        # 开始处理数据集和ai评测
-        self.start_evaluation(task_id)
+            if len(file_paths) > 0:
+                dataset_id = Service().upload_datasets(file_paths)
+        except Exception as e:
+            return 0
+        logging.info(f"end process online dataset: {dataset_ids}")
+        return dataset_id
+
+    # ========== 指标评估相关方法 ==========
+
+    def start_metric_evaluation(self, task_id: int):
+        """启动指标评估任务。
+
+        作为独立并行任务，在数据集处理完成后执行。
+
+        Args:
+            task_id (int): 任务 ID。
+
+        Returns:
+            None: 无返回值。
+        """
+        try:
+            task = self.get_task_by_id(task_id)
+            logging.info(f'开始指标评估任务：{task_id}')
+            
+            # 获取任务的指标配置
+            metrics = EvaluationMetric.query.filter_by(
+                task_id=task_id
+            ).all()
+            
+            if not metrics:
+                logging.warning(f'任务 {task_id} 没有测评的指标配置')
+                # db.session.commit()
+                return
+            
+            for metric in metrics:
+                # 获取数据集数据
+                dataset_data = EvaluationDatasetData.query.filter_by(dataset_id=metric.dataset_id).all()
+            
+                if not dataset_data:
+                    logging.warning(f'任务 {task_id} 的数据集{metric.dataset_id}为空')
+                    return
+            
+                score = self._evaluate_single_metric(
+                    metric_name=metric.metric_name,
+                    samples=dataset_data
+                )
+
+                for d in dataset_data:
+                    d.is_evaluated = True
+                # 更新状态为完成
+                metric.metric_score = score
+                db.session.flush()
+            
+            task.status = "done"
+            db.session.commit()
+            logging.info(f'指标评估任务完成：{task_id}')
+            
+        except Exception as e:
+            logging.error(f'指标评估任务失败：{task_id}, 错误：{e}')
+
+    def _evaluate_single_metric(
+        self, 
+        metric_name: str,
+        samples: list
+    ):
+        """评估单个指标。
+
+        Args:
+            task_id (int): 任务 ID。
+            dataset_id (int): 数据集 ID。
+            metric_name (str): 指标名称。
+            samples (list): 数据样本列表。
+
+        Returns:
+            None: 无返回值。
+        """
+        metric = MetricFactory.create_metric(metric_name)
+        if not metric:
+            logging.error(f'无法创建指标实例：{metric_name}')
+            return
+        
+        logging.info(f'开始评估指标 {metric_name}，样本数：{len(samples)}')
+        
+        # 对每个样本进行评估
+        responses = []
+        references = []
+        instructions = []
+        for sample in samples:
+            responses.append(sample.response)
+            references.append(sample.output)
+            instructions.append(sample.instruction)
+            
+        # 执行评估
+        result = metric.evaluate_batch(responses, references, instructions)
+        score = metric.get_display_score(result, metric_name)
+        logging.info(f'指标 {metric_name} 评估完成 {score}')
+        return score
+            
+    def get_metric_evaluation_results(self, task_id: int) -> list:
+        """获取指标评估结果。
+
+        Args:
+            task_id (int): 任务 ID。
+
+        Returns:
+            list: 指标评估结果，包含每个指标的平均分、标准差等统计信息。
+        """
+        # 获取所有指标评估分数
+        metrics = EvaluationMetric.query.filter_by(
+            task_id=task_id
+        ).all()
+        
+        dataset_groups = defaultdict(lambda: {
+            "dataset_name": None,
+            "metrics": []
+        })
+        for metric in metrics:
+            file_name = EvaluationDatasetFile.query.filter_by(id=metric.dataset_id).with_entities(EvaluationDatasetFile.name).scalar()
+            dataset_name = os.path.basename(file_name)
+            if dataset_groups[metric.dataset_id]["dataset_name"] is None:
+                dataset_groups[metric.dataset_id]["dataset_name"] = dataset_name
+            # 追加指标
+            dataset_groups[metric.dataset_id]["metrics"].append({
+                "metric_name": metric.metric_name,
+                "metric_score": metric.metric_score  # 注意：原代码 metric.metric.score 可能是笔误
+            })
+
+        results = [
+            {
+                "dataset_id": dataset_id,
+                "dataset_name": info["dataset_name"],
+                "metrics": info["metrics"]
+            }
+            for dataset_id, info in dataset_groups.items()
+        ]
+        
+        return results

@@ -43,6 +43,8 @@ from parts.urls import api
 from utils.util_database import db
 
 from .service import Service
+from .metrics import MetricFactory
+from .dataset_analyzer import MetricRecommender
 
 
 class UploadDataset(Resource):
@@ -443,32 +445,37 @@ class CreateTask(Resource):
                 return build_response(
                     message="请填写ai评测参数(测评器或prompt)", status=400
                 )
-            if data.get("prompt", ""):
-                required_substrings = [
-                    "{scene}",
-                    "{scene_descrp}",
-                    "{standard}",
-                    "{instruction}",
-                    "{output}",
-                    "{response}",
-                ]
-                for substring in required_substrings:
-                    if substring not in data["prompt"]:
-                        return build_response(
-                            message=f"prompt中缺少 {substring}", status=400
-                        )
-            if (
-                data.get("ai_evaluator_name", "")
-                and data["model_name"] == data["ai_evaluator_name"]
-            ):
-                return build_response(
-                    message="ai测评器与被测模型不能为同一个", status=400
-                )
-            if data["evaluation_type"] == "offline":
-                dataset_id = Service().set_offline_dataset_id(data["dataset_id"])
-            else:
-                # 在线数据集后续处理
+            evaluation_method = data.get("evaluation_method", "")
+            if evaluation_method == "metric":
                 dataset_id = 0
+            else:
+                if data.get("prompt", ""):
+                    required_substrings = [
+                        "{scene}",
+                        "{scene_descrp}",
+                        "{standard}",
+                        "{instruction}",
+                        "{output}",
+                        "{response}",
+                    ]
+                    for substring in required_substrings:
+                        if substring not in data["prompt"]:
+                            return build_response(
+                                message=f"prompt中缺少 {substring}", status=400
+                            )
+                if (
+                    data.get("ai_evaluator_name", "")
+                    and data["model_name"] == data["ai_evaluator_name"]
+                ):
+                    return build_response(
+                        message="ai测评器与被测模型不能为同一个", status=400
+                    )
+                if data["evaluation_type"] == "offline":
+                    dataset_id = Service().set_offline_dataset_id(data["dataset_id"])
+                else:
+                    dataset_id = Service().process_online_dataset(data["dataset_id"])
+                    if not dataset_id:
+                        return build_response(message="处理在线数据集失败", status=400)
             # 创建 Task 实例
             if Service().check_task_name_notunique(
                 data["task_name"], current_user.current_tenant_id
@@ -476,33 +483,106 @@ class CreateTask(Resource):
                 return build_response(message="任务名称已存在", status=400)
             task_id = Service().create_task(dataset_id, data)
 
-            # 创建每个维度的实例
-            Service().create_dimension(data["dimensions"], task_id)
+            # 根据测评方式处理后续逻辑
+            if evaluation_method == "metric":
+                Service().process_metric_dataset(task_id, data)
+            else:
+                Service().create_dimension(data.get("dimensions", []), task_id)
 
-            # 在线数据集要查找出平台的数据集文件处理以及ai测评
             @copy_current_request_context
-            def process_evaluation(dataset_ids, task_id):
-                logging.info(f"start process_evaluation: {dataset_id}, {task_id}")
+            def process_evaluation(task_id, evaluation_method):
+                logging.info(f"start process_evaluation: {task_id}")
                 app = current_app._get_current_object()
                 with app.app_context():
-                    Service().process_online_dataset(dataset_ids, task_id)
+                    Service().start_evaluation(task_id, evaluation_method)
 
-            thread = Thread(
-                target=process_evaluation, args=(data["dataset_id"], task_id)
-            )
+            thread = Thread(target=process_evaluation, args=(task_id, evaluation_method))
             thread.start()
+
             LogService().add(
                 Module.MODEL_EVALUATE,
                 Action.CREATE_EVALUATE_TASK,
                 task_method=(
-                    "AI测评" if data["evaluation_method"] == "ai" else "人工测评"
+                    "AI 测评" if evaluation_method == "ai" else 
+                    "指标测评" if evaluation_method == "metric" else "人工测评"
                 ),
                 task_name=data["task_name"],
             )
             return build_response(message="任务创建成功")
         except Exception as e:
             db.session.rollback()
+            import traceback
+            traceback.print_exc()
             return build_response(message="任务创建失败：" + str(e), status=500)
+
+
+# ========== 指标评估相关 API ==========
+class AnalyzeDatasetMetrics(Resource):
+    """分析数据集并推荐指标 API。
+    """
+
+    @login_required
+    def post(self):
+        """分析数据集并推荐评估指标。
+
+        Args:
+            dataset_id (int): 数据集 ID。
+            dataset_type (str): 数据集类型。
+
+        Returns:
+            dict: 推荐的指标列表。
+        """
+        try:
+            data = request.get_json()
+            dataset_ids = data.get("dataset_ids")
+            dataset_type = data.get("dataset_type")
+            
+            # 获取指标详细信息
+            all_metrics = MetricFactory.get_all_metrics()
+            metric_info = {m["name"]: m for m in all_metrics}
+            result = []
+            for dataset_id in dataset_ids:
+                recommendations = Service().analyze_and_recommend_metrics(dataset_id, dataset_type)
+                temp = {
+                    "dataset_id": dataset_id,
+                    "metrics": [],
+                }
+                for metric_name in recommendations:
+                    info = metric_info.get(metric_name, {})
+                    temp["metrics"].append({
+                        "metric_name": metric_name,
+                        "description": info.get("description", ""),
+                    })
+                result.append(temp)
+
+            return build_response(result=result)
+        
+        except Exception as e:
+            logging.error(f"分析数据集并推荐指标失败：{e}")
+            return build_response(message="分析失败：" + str(e), status=500)
+
+
+class SupportedMetrics(Resource):
+    """支持的评估指标列表 API。
+
+    Returns:
+        dict: 所有支持的评估指标信息。
+    """
+
+    @login_required
+    def get(self):
+        """获取所有支持的评估指标信息。
+
+        Returns:
+            dict: 指标列表。
+        """
+        try:
+            metrics = MetricFactory.get_all_metrics()
+            return build_response(result={"metrics": metrics})
+        except Exception as e:
+            logging.error(f"获取支持的指标列表失败：{e}")
+            return build_response(message="获取指标列表失败：" + str(e), status=500)
+
 
 
 class EvaluationDimension(Resource):
@@ -856,132 +936,135 @@ class EvaluationSummaryAPI(Resource):
         """
         summary_data = []
         logging.info(f"EvaluationSummaryAPI.get_summary: {task.id}")
-        # 遍历每个维度
-        dimensions = Service().get_evaluation_dimensions(task.id)
-        dimension_scores = Service().dimension_score_for_task(task.id)
-        for dimension in dimensions:
-            dscore = dimension_scores.get(dimension.id, {"total": 0, "count": 0})
-            dimension_summary = {
-                "dimension_name": dimension.dimension_name,
-                "average_score": 0,
-                "std_dev": 0,
-                "total_score": 0,
-                "indicators": [],
-            }
+        if task.evaluation_method == "metric":
+            summary_data = Service().get_metric_evaluation_results(task.id)
+        else:
+            # 遍历每个维度
+            dimensions = Service().get_evaluation_dimensions(task.id)
+            dimension_scores = Service().dimension_score_for_task(task.id)
+            for dimension in dimensions:
+                dscore = dimension_scores.get(dimension.id, {"total": 0, "count": 0})
+                dimension_summary = {
+                    "dimension_name": dimension.dimension_name,
+                    "average_score": 0,
+                    "std_dev": 0,
+                    "total_score": 0,
+                    "indicators": [],
+                }
 
-            total_score = 0
-            score_list = []
-            if task.evaluation_method == "ai":
-                logging.info(
-                    f"EvaluationSummaryAPI.get_summary 开始计算ai标准差: {dscore}"
-                )
-                # 获取每个维度的总分
-                dimension_summary["total_score"] = dscore.get("total", 0) or 0
-                count = dscore.get("count", 0) or 0
-                dimension_summary["average_score"] = round(
-                    0 if count == 0 else dimension_summary["total_score"] / count, 2
-                )
-
-                # 修复标准差计算 - 需要获取所有评分的详细信息来计算标准差
-                import math
-
-                try:
-                    # 获取该维度的所有评分
-                    from parts.evalution.model import EvaluationScore
-
-                    scores = (
-                        db.session.query(EvaluationScore.score)
-                        .filter(
-                            EvaluationScore.task_id == task.id,
-                            EvaluationScore.dimension_id == dimension.id,
-                        )
-                        .all()
+                total_score = 0
+                score_list = []
+                if task.evaluation_method == "ai":
+                    logging.info(
+                        f"EvaluationSummaryAPI.get_summary 开始计算ai标准差: {dscore}"
+                    )
+                    # 获取每个维度的总分
+                    dimension_summary["total_score"] = dscore.get("total", 0) or 0
+                    count = dscore.get("count", 0) or 0
+                    dimension_summary["average_score"] = round(
+                        0 if count == 0 else dimension_summary["total_score"] / count, 2
                     )
 
-                    if scores and len(scores) > 1:
-                        score_values = [int(s[0]) for s in scores if s[0] is not None]
-                        if score_values:
-                            mean = sum(score_values) / len(score_values)
-                            variance = sum((x - mean) ** 2 for x in score_values) / (
-                                len(score_values) - 1
+                    # 修复标准差计算 - 需要获取所有评分的详细信息来计算标准差
+                    import math
+
+                    try:
+                        # 获取该维度的所有评分
+                        from parts.evalution.model import EvaluationScore
+
+                        scores = (
+                            db.session.query(EvaluationScore.score)
+                            .filter(
+                                EvaluationScore.task_id == task.id,
+                                EvaluationScore.dimension_id == dimension.id,
                             )
-                            dimension_summary["std_dev"] = round(math.sqrt(variance), 2)
+                            .all()
+                        )
+
+                        if scores and len(scores) > 1:
+                            score_values = [int(s[0]) for s in scores if s[0] is not None]
+                            if score_values:
+                                mean = sum(score_values) / len(score_values)
+                                variance = sum((x - mean) ** 2 for x in score_values) / (
+                                    len(score_values) - 1
+                                )
+                                dimension_summary["std_dev"] = round(math.sqrt(variance), 2)
+                            else:
+                                dimension_summary["std_dev"] = 0
                         else:
                             dimension_summary["std_dev"] = 0
-                    else:
-                        dimension_summary["std_dev"] = 0
-                except Exception as e:
-                    logging.error(
-                        f"EvaluationSummaryAPI.get_summary 计算标准差失败: {str(e)}"
-                    )
-                    # 如果计算标准差失败，设置为0
-                    dimension_summary["std_dev"] = 0
-                logging.info(
-                    f"EvaluationSummaryAPI.get_summary 计算标准差完成: {dimension_summary}"
-                )
-
-            else:
-                # 遍历每个维度的指标
-                dimension_options = Service().get_evaluation_dimensions_option(
-                    dimension.id
-                )
-                logging.info(
-                    f"EvaluationSummaryAPI.get_summary 人工测评维度选项: {len(dimension_options)}"
-                )
-                for option in dimension_options:
-                    try:
-                        option_count = Service().count_evaluation_option(
-                            task.id, option.id
-                        )
-                        logging.info(
-                            f"EvaluationSummaryAPI.get_summary 选项{option.id}计数: {option_count}"
-                        )
-                        # 计算该指标的总得分
-                        option_total_score = option_count * option.value
-                        total_score += option_total_score
-                        score_list.append(option_total_score)
-                        # 添加指标数据
-                        dimension_summary["indicators"].append(
-                            {
-                                "option_id": option.id,
-                                "name": option.option_description,
-                                "score": option.value,
-                                "total_score": option_total_score,
-                                "percentage": 0,  # 稍后计算占比
-                            }
-                        )
                     except Exception as e:
                         logging.error(
-                            f"EvaluationSummaryAPI.get_summary 处理选项{option.id}失败: {str(e)}"
+                            f"EvaluationSummaryAPI.get_summary 计算标准差失败: {str(e)}"
                         )
-                        # 如果处理某个选项失败，跳过该选项
-                        continue
-
-                # 计算平均分、标准差和各个指标占比
-                if score_list:
-                    dimension_summary["average_score"] = round(
-                        sum(score_list) / len(score_list), 2
+                        # 如果计算标准差失败，设置为0
+                        dimension_summary["std_dev"] = 0
+                    logging.info(
+                        f"EvaluationSummaryAPI.get_summary 计算标准差完成: {dimension_summary}"
                     )
-                    dimension_summary["std_dev"] = round(
-                        (
-                            sum(
-                                (x - dimension_summary["average_score"]) ** 2
-                                for x in score_list
+
+                else:
+                    # 遍历每个维度的指标
+                    dimension_options = Service().get_evaluation_dimensions_option(
+                        dimension.id
+                    )
+                    logging.info(
+                        f"EvaluationSummaryAPI.get_summary 人工测评维度选项: {len(dimension_options)}"
+                    )
+                    for option in dimension_options:
+                        try:
+                            option_count = Service().count_evaluation_option(
+                                task.id, option.id
                             )
-                            / len(score_list)
-                        )
-                        ** 0.5,
-                        2,
-                    )
-                dimension_summary["total_score"] = total_score
+                            logging.info(
+                                f"EvaluationSummaryAPI.get_summary 选项{option.id}计数: {option_count}"
+                            )
+                            # 计算该指标的总得分
+                            option_total_score = option_count * option.value
+                            total_score += option_total_score
+                            score_list.append(option_total_score)
+                            # 添加指标数据
+                            dimension_summary["indicators"].append(
+                                {
+                                    "option_id": option.id,
+                                    "name": option.option_description,
+                                    "score": option.value,
+                                    "total_score": option_total_score,
+                                    "percentage": 0,  # 稍后计算占比
+                                }
+                            )
+                        except Exception as e:
+                            logging.error(
+                                f"EvaluationSummaryAPI.get_summary 处理选项{option.id}失败: {str(e)}"
+                            )
+                            # 如果处理某个选项失败，跳过该选项
+                            continue
 
-                for indicator in dimension_summary["indicators"]:
-                    if total_score > 0:
-                        indicator["percentage"] = (
-                            f"{(indicator['total_score'] / total_score) * 100:.1f}%"
+                    # 计算平均分、标准差和各个指标占比
+                    if score_list:
+                        dimension_summary["average_score"] = round(
+                            sum(score_list) / len(score_list), 2
                         )
+                        dimension_summary["std_dev"] = round(
+                            (
+                                sum(
+                                    (x - dimension_summary["average_score"]) ** 2
+                                    for x in score_list
+                                )
+                                / len(score_list)
+                            )
+                            ** 0.5,
+                            2,
+                        )
+                    dimension_summary["total_score"] = total_score
 
-            summary_data.append(dimension_summary)
+                    for indicator in dimension_summary["indicators"]:
+                        if total_score > 0:
+                            indicator["percentage"] = (
+                                f"{(indicator['total_score'] / total_score) * 100:.1f}%"
+                            )
+
+                summary_data.append(dimension_summary)
         # 返回结果
         return {
             "task_name": task.name,
@@ -1062,7 +1145,7 @@ class DownloadReportExcel(Resource):
             ["任务名：", summary["task_name"]],
             [
                 "测评类型：",
-                "人工测评" if summary["evaluation_method"] == "manual" else "AI评测",
+                "AI 测评" if summary["evaluation_method"] == "ai" else "指标测评" if summary["evaluation_method"] == "metric" else "人工测评",
             ],
             [],
             [],
@@ -1101,6 +1184,14 @@ class DownloadReportExcel(Resource):
             data.append(option_head_line)
             for option_line in option_total_line.values():
                 data.append(option_line)
+        elif summary["evaluation_method"] == "metric":
+            evaluation_method_name = "指标测评"
+            file_name_prefix = f'{summary["task_name"]}-指标测评'
+            data.append(["数据集", "指标名称", "得分"])
+            for metrics in summary["dimensions"]:
+                dataset_name = metrics["dataset_name"]
+                for metric in metrics["metrics"]:
+                    data.append([dataset_name, metric["metric_name"], metric["metric_score"]])
         else:
             evaluation_method_name = "AI评测"
             file_name_prefix = f'{summary["task_name"]}-AI评测'
@@ -1243,6 +1334,12 @@ api.add_resource(
 
 api.add_resource(
     DownloadReportExcel, "/model_evalution/evaluation_summary_download/<int:task_id>"
+)
+api.add_resource(
+    AnalyzeDatasetMetrics, "/model_evalution/analyze_dataset_metrics"
+)
+api.add_resource(
+    SupportedMetrics, "/model_evalution/supported_metrics"
 )
 api.add_resource(
     DownloadDatasetTpl,

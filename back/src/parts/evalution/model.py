@@ -165,6 +165,7 @@ class Task(db.Model):
             "dataset_processing": "数据集处理中",
             "ai_evaluating": "AI测评中",
             "manual_evaluating": "人工测评中",
+            "metric_evaluating": "指标测评中",
             "dataset_inference_failed": "数据集处理失败",
             "ai_evalute_failed": "AI测评失败",
             "ai_evaluated": "AI测评结束",
@@ -179,11 +180,17 @@ class Task(db.Model):
         Returns:
             int: 数据集中的总数据条数。
         """
-        return (
-            db.session.query(EvaluationDatasetData)
-            .filter_by(dataset_id=self.dataset_id)
-            .count()
-        )
+        if self.evaluation_method == "metric":
+            return (
+                EvaluationDatasetData.query.filter(EvaluationDatasetData.dataset_id.in_(db.session.query(EvaluationMetric.dataset_id).filter_by(task_id=self.id)))
+                .count()
+            )
+        else:
+            return (
+                db.session.query(EvaluationDatasetData)
+                .filter_by(dataset_id=self.dataset_id)
+                .count()
+            )
 
     @property
     def completed(self):
@@ -192,12 +199,19 @@ class Task(db.Model):
         Returns:
             int: 已完成评估的数据条数。
         """
-        return (
-            db.session.query(EvaluationDatasetData)
-            .filter_by(dataset_id=self.dataset_id)
-            .filter_by(is_evaluated=True)
-            .count()
-        )
+        if self.evaluation_method == "metric":
+            return (
+                EvaluationDatasetData.query.filter(EvaluationDatasetData.dataset_id.in_(db.session.query(EvaluationMetric.dataset_id).filter_by(task_id=self.id)))
+                .filter_by(is_evaluated=True)
+                .count()
+            )
+        else:
+            return (
+                db.session.query(EvaluationDatasetData)
+                .filter_by(dataset_id=self.dataset_id)
+                .filter_by(is_evaluated=True)
+                .count()
+            )
 
     @property
     def process(self):
@@ -207,8 +221,9 @@ class Task(db.Model):
             str: 处理进度字符串，格式为"已完成/总数"。
         """
         # 获取已评测的数据量/所有数据量
-        if self.total == self.completed:
-            self.status = "done"
+        if self.evaluation_method != "metric":
+            if self.total == self.completed:
+                self.status = "done"
 
         return f"{self.completed}/{self.total}"
 
@@ -230,7 +245,7 @@ class Task(db.Model):
         Returns:
             str: 评估方法的中文名称，"AI测评"或"人工测评"。
         """
-        return "AI测评" if self.evaluation_method == "ai" else "人工测评"
+        return "AI 测评" if self.evaluation_method == "ai" else "指标测评" if self.evaluation_method == "metric" else "人工测评"
 
     @property
     def ai_eva_success(self):
@@ -384,3 +399,28 @@ class EvaluationScore(db.Model):
     score = db.Column(db.Integer)
     remark = db.Column(db.Text)
     evaluated_at = db.Column(db.DateTime, default=db.func.now())
+
+
+class EvaluationMetric(db.Model):
+    """评估指标配置模型，用于存储数据集对应的评估指标配置。
+
+    该模型存储每个数据集应该使用哪些评估指标，以及指标的启用状态。
+
+    Attributes:
+        id (int): 配置 ID，主键。
+        dataset_id (int): 数据集 ID。
+        task_id (int): 任务 ID。
+        metric_name (str): 指标名称（如 rouge-1, rouge-2, bleu, f1, accuracy 等）。
+        metric_description (str): 指标描述。
+        metric_score (float): 指标分数。
+        created_at (datetime): 创建时间。
+    """
+
+    __tablename__ = "evaluation_metrics"
+    id = db.Column(db.Integer, primary_key=True)
+    dataset_id = db.Column(db.Integer, nullable=False)
+    task_id = db.Column(db.Integer, nullable=False)
+    metric_name = db.Column(db.String(50), nullable=False)
+    metric_description = db.Column(db.String(200))
+    metric_score = db.Column(db.Float, nullable=True)
+    created_at = db.Column(db.DateTime, default=db.func.now())
