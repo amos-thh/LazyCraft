@@ -117,7 +117,7 @@ class ToolService:
         for tool in paginate.items:
             self.tool_add_auth_attribute(tool)
             if tool.user_id and tool.user_id == Account.get_administrator_id():
-                tool.user_name = "Lazy LLM官方"
+                tool.user_name = "官方平台内置"
             else:
                 tool.user_name = getattr(
                     db.session.get(Account, tool.user_id), "name", ""
@@ -588,6 +588,8 @@ class ToolService:
                     raise ValueError(f"Required field '{tool_field.name}' is missing")
 
                 if tool_field.field_use_model == "path":
+                    path_params[tool_field.name] = str(value)
+                elif tool_field.field_use_model == "query":
                     path_params[tool_field.name] = str(value)
                 elif tool_api.request_type.upper() == "GET":
                     params[tool_field.name] = str(value)

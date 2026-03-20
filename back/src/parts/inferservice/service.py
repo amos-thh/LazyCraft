@@ -514,7 +514,7 @@ class InferService:
                     and infer_model_service_group.created_by
                     == Account.get_administrator_id()
                 ):
-                    user_name = "Lazy LLM官方"
+                    user_name = "官方平台内置"
                 else:
                     user_name = getattr(
                         db.session.get(Account, infer_model_service_group.created_by),

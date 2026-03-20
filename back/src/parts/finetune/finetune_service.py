@@ -114,9 +114,9 @@ class FinetuneService:
         )
         for i in pagination.items:
             if i.created_by and i.created_by == Account.get_administrator_id():
-                i.user_name = "Lazy LLM官方"
+                i.user_name = "官方平台内置"
                 if i.created_by_account:
-                    i.created_by_account.name = "Lazy LLM官方"
+                    i.created_by_account.name = "官方平台内置"
             else:
                 i.user_name = getattr(db.session.get(Account, i.created_by), "name", "")
             # 训练时长计算逻辑：始终优先使用 LazyLLM 的 cost 值（如果存在且有效）
