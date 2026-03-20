@@ -251,7 +251,7 @@ class ApikeyChat(Resource):
         if app_model.enable_api_call != "1":
             return {"message": "应用未开启api调用"}, 401
 
-        content = args["inputs"][0]
+        content = args["inputs"]
         files_list = args.get("files") or []
         history_list = []
 
@@ -262,7 +262,7 @@ class ApikeyChat(Resource):
         turn_number = int(time.time() * 1000) % 10000 + 1
 
         for sse_line in app_run.run_stream(
-            [content],
+            content,
             files_list,
             history_list,
             account=account,
